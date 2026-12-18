@@ -7,7 +7,109 @@
 
 // Provides Minecraft server address resolution and connectivity checks.
 import Foundation
+import dnssd
 import os
+
+private struct SendableDNSServiceRef: @unchecked Sendable {
+    let value: DNSServiceRef
+}
+
+private let srvRecordQueryReply: DNSServiceQueryRecordReply = {
+    _, _, _, errorCode, _, _, _, dataLength, data, _, context in
+    guard let context else { return }
+    let query = Unmanaged<SRVRecordQuery>.fromOpaque(context).takeUnretainedValue()
+    guard errorCode == kDNSServiceErr_NoError else {
+        query.finish(nil)
+        return
+    }
+    query.finish(parseSRVRecord(data, length: dataLength))
+}
+
+private func parseSRVRecord(
+    _ data: UnsafeRawPointer?,
+    length: UInt16,
+) -> (address: String, port: Int)? {
+    guard let data, length >= 7 else { return nil }
+
+    let bytes = UnsafeRawBufferPointer(start: data, count: Int(length))
+    let port = Int(bytes[4]) << 8 | Int(bytes[5])
+    guard port > 0 else { return nil }
+
+    var labels: [String] = []
+    var offset = 6
+    var hasTerminator = false
+    while offset < bytes.count {
+        let labelLength = Int(bytes[offset])
+        offset += 1
+        if labelLength == 0 {
+            hasTerminator = true
+            break
+        }
+        guard labelLength <= 63, offset + labelLength <= bytes.count,
+              let label = String(bytes: bytes[offset ..< offset + labelLength], encoding: .utf8)
+        else { return nil }
+        labels.append(label)
+        offset += labelLength
+    }
+
+    let target = labels.joined(separator: ".")
+    guard hasTerminator, !target.isEmpty else { return nil }
+    return (address: target, port: port)
+}
+
+private final class SRVRecordQuery: @unchecked Sendable {
+    private let continuation: CheckedContinuation<(address: String, port: Int)?, Never>
+    let queue = DispatchQueue(label: "MinecraftServerKit.SRVRecordQuery")
+
+    private let lock = NSLock()
+    private var serviceRef: DNSServiceRef?
+    private var retainedContext: Unmanaged<SRVRecordQuery>?
+    private var isFinished = false
+
+    init(continuation: CheckedContinuation<(address: String, port: Int)?, Never>) {
+        self.continuation = continuation
+    }
+
+    func makeContext() -> UnsafeMutableRawPointer {
+        let context = Unmanaged.passRetained(self)
+        lock.lock()
+        retainedContext = context
+        lock.unlock()
+        return context.toOpaque()
+    }
+
+    func setServiceRef(_ serviceRef: DNSServiceRef) {
+        lock.lock()
+        self.serviceRef = serviceRef
+        lock.unlock()
+    }
+
+    func finish(_ result: (address: String, port: Int)?) {
+        lock.lock()
+        guard !isFinished else {
+            lock.unlock()
+            return
+        }
+        isFinished = true
+        let serviceRef = self.serviceRef.map(SendableDNSServiceRef.init(value:))
+        self.serviceRef = nil
+        let retainedContext = self.retainedContext
+        self.retainedContext = nil
+        lock.unlock()
+
+        guard let serviceRef else {
+            retainedContext?.release()
+            continuation.resume(returning: result)
+            return
+        }
+
+        queue.async {
+            DNSServiceRefDeallocate(serviceRef.value)
+            retainedContext?.release()
+            self.continuation.resume(returning: result)
+        }
+    }
+}
 
 /// The status of a server connection check.
 public enum ServerConnectionStatus: Sendable {
@@ -101,83 +203,35 @@ public enum NetworkUtils {
     /// - Returns: The target address and port from the SRV record, or `nil` if not found.
     private static func querySRVRecord(for domain: String) async -> (address: String, port: Int)? {
         let srvName = "_minecraft._tcp.\(domain)"
+        return await withCheckedContinuation { (continuation: CheckedContinuation<(address: String, port: Int)?, Never>) in
+            let query = SRVRecordQuery(continuation: continuation)
+            var serviceRef: DNSServiceRef?
+            let error = DNSServiceQueryRecord(
+                &serviceRef,
+                0,
+                0,
+                srvName,
+                UInt16(kDNSServiceType_SRV),
+                UInt16(kDNSServiceClass_IN),
+                srvRecordQueryReply,
+                query.makeContext(),
+            )
 
-        guard let output = await runDigShortSRVQuery(srvName: srvName) else { return nil }
-
-        let lines = output.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines)
-        guard let firstLine = lines.first, !firstLine.isEmpty else {
-            return nil
-        }
-
-        let components = firstLine.split(separator: " ").map(String.init)
-        guard components.count >= 4 else {
-            return nil
-        }
-
-        guard let port = Int(components[2]), port > 0, port <= 65535 else {
-            return nil
-        }
-
-        var target = components[3]
-        if target.hasSuffix(".") {
-            target = String(target.dropLast())
-        }
-
-        return (address: target, port: port)
-    }
-
-    private static func runDigShortSRVQuery(srvName: String) async -> String? {
-        await withCheckedContinuation { continuation in
-            final class ResumeGuard: @unchecked Sendable {
-                private let lock = NSLock()
-                private var didResume = false
-                private let continuation: CheckedContinuation<String?, Never>
-
-                init(continuation: CheckedContinuation<String?, Never>) {
-                    self.continuation = continuation
-                }
-
-                func resumeOnce(_ value: String?) {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    guard !didResume else { return }
-                    didResume = true
-                    continuation.resume(returning: value)
-                }
-            }
-            let resumeGuard = ResumeGuard(continuation: continuation)
-
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/dig")
-            process.arguments = ["+short", "SRV", srvName]
-
-            let stdoutPipe = Pipe()
-            process.standardOutput = stdoutPipe
-            process.standardError = Pipe()
-
-            process.terminationHandler = { proc in
-                let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                try? stdoutPipe.fileHandleForReading.close()
-
-                guard proc.terminationStatus == 0 else {
-                    logger.debug("dig query failed, exit status: \(proc.terminationStatus)")
-                    resumeGuard.resumeOnce(nil)
-                    return
-                }
-
-                guard let output = String(data: data, encoding: .utf8) else {
-                    resumeGuard.resumeOnce(nil)
-                    return
-                }
-
-                resumeGuard.resumeOnce(output)
+            guard error == kDNSServiceErr_NoError, let serviceRef else {
+                logger.debug("Failed to start DNS-SD SRV query: \(error)")
+                query.finish(nil)
+                return
             }
 
-            do {
-                try process.run()
-            } catch {
-                logger.debug("Failed to launch dig process: \(error.localizedDescription)")
-                resumeGuard.resumeOnce(nil)
+            query.setServiceRef(serviceRef)
+            guard DNSServiceSetDispatchQueue(serviceRef, query.queue) == kDNSServiceErr_NoError else {
+                logger.debug("Failed to schedule DNS-SD SRV query")
+                query.finish(nil)
+                return
+            }
+
+            query.queue.asyncAfter(deadline: .now() + 15) {
+                query.finish(nil)
             }
         }
     }
